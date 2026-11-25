@@ -5,6 +5,7 @@ using MediatR;
 namespace CompanyService.Application.Queries.GetCompanyById {
     public record GetCompanyByIdQuery(Guid Id) : IRequest<CompanyDto>, ICachedQuery
     {
-        public string CacheKey => $"company:{Id}";
+        public string CacheKey => CacheKeys.CompanyById(Id);
+        public TimeSpan Ttl => CacheTtl.Entity;
     }
 }

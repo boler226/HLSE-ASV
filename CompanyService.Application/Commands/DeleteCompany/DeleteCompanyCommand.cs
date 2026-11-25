@@ -2,8 +2,9 @@
 using MediatR;
 
 namespace CompanyService.Application.Commands.DeleteCompany {
-    public record DeleteCompanyCommand(Guid Id) : IRequest, ICachedQuery
+    public record DeleteCompanyCommand(Guid Id) : IRequest, ICacheInvalidatingCommand
     {
-        public string CacheKey => $"company:{Id}";
+        public IReadOnlyCollection<string> CacheKeysToInvalidate =>
+            [CacheKeys.AllCompanies, CacheKeys.CompanyById(Id)];
     }
 }

@@ -7,8 +7,10 @@ using System.Threading.Tasks;
 using CompanyService.Application.Behaviors;
 
 namespace CompanyService.Application.Commands.UpdateCompany {
-    public record UpdateCompanyCommand(Guid Id, string Name, string Email, string Address) : IRequest, ICachedQuery
+    public record UpdateCompanyCommand(Guid Id, string Name, string Email, string Address)
+        : IRequest, ICacheInvalidatingCommand
     {
-        public string CacheKey => $"company:{Id}";
+        public IReadOnlyCollection<string> CacheKeysToInvalidate =>
+            [CacheKeys.AllCompanies, CacheKeys.CompanyById(Id)];
     }
 }

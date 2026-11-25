@@ -25,6 +25,10 @@ builder.Services.AddHealthChecks()
     .AddCheck<PostgresHealthCheck>("postgres")
     .AddCheck<RedisHealthCheck>("redis");
 
+// Лаба 4: телеметрія кешу (на запит) та короткозамикач Redis (на процес)
+builder.Services.AddScoped<ICacheTelemetry, CacheTelemetry>();
+builder.Services.AddSingleton<CacheCircuitBreaker>();
+
 builder.WebHost.ConfigureKestrel(options => {
     options.ListenAnyIP(5001); // HTTP
 });
@@ -34,7 +38,7 @@ builder.Services.AddCors(options => {
         policy.AllowAnyOrigin()
         .AllowAnyHeader()
         .AllowAnyMethod()
-        .WithExposedHeaders("X-Instance-ID");
+        .WithExposedHeaders("X-Instance-ID", "X-Cache", "X-Cache-Invalidated");
     });
 });
 
@@ -53,6 +57,16 @@ var instanceId = Environment.MachineName;
 app.Use(async (ctx, next) => {
     ctx.Response.OnStarting(() => {
         ctx.Response.Headers["X-Instance-ID"] = instanceId;
+
+        // Лаба 4: звідки прийшли дані (HIT / MISS / BYPASS) та які ключі інвалідовано
+        var cache = ctx.RequestServices.GetService<ICacheTelemetry>();
+        if (cache is not null)
+        {
+            if (cache.Outcome != CacheOutcome.None)
+                ctx.Response.Headers["X-Cache"] = cache.Outcome.ToString().ToUpperInvariant();
+            if (cache.InvalidatedKeys is not null)
+                ctx.Response.Headers["X-Cache-Invalidated"] = cache.InvalidatedKeys;
+        }
         return Task.CompletedTask;
     });
     await next();

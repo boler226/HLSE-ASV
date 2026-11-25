@@ -48,6 +48,9 @@ services:
   redis:
     image: redis:7-alpine
     container_name: redis
+    # Кеш: без персистентності (після рестарту порожній, не воскрешає застарілі ключі),
+    # з обмеженням пам'яті та витісненням LRU при переповненні
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "6379:6379"
     healthcheck:
