@@ -69,7 +69,7 @@ docker run --rm -i --network hlse-asv_backend -e VUS=50 -e DURATION=30s grafana/
 ## 5. Балансування та Health Check у Nginx
 
 - **Passive health check:** `max_fails=2 fail_timeout=10s` — після 2 невдач за 10 с вузол тимчасово виключається з пулу.
-- **Failover без 5xx:** `proxy_next_upstream error timeout http_502 http_503 http_504` + `proxy_next_upstream_tries 3` —
+- **Повтор при збої інстансу:** `proxy_next_upstream error timeout http_502 http_504` + `proxy_next_upstream_tries 3` —
   невдалий запит прозоро повторюється на іншому вузлі. `proxy_connect_timeout 1s` дозволяє швидко виявити мертвий вузол.
 - **Active health check:** у Nginx OSS відсутній (директива `health_check` є лише в Nginx Plus). Альтернатива з активними
   перевірками `GET /health` — HAProxy (`option httpchk GET /health`).

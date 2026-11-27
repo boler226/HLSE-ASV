@@ -7,5 +7,6 @@ namespace CompanyService.Application.Queries.GetCompanyById {
     {
         public string CacheKey => CacheKeys.CompanyById(Id);
         public TimeSpan Ttl => CacheTtl.Entity;
+        public bool RequiresPrimary => true;
     }
 }

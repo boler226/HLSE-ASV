@@ -12,6 +12,7 @@
 4. [Опис API](#4-опис-api)
 5. [Розподіл відповідальності](#5-розподіл-відповідальності)
 6. [Аналіз вузьких місць (Bottleneck Analysis)](#6-аналіз-вузьких-місць-bottleneck-analysis)
+7. [Лабораторна робота 6 — Реплікація PostgreSQL](#7-лабораторна-робота-6--реплікація-postgresql)
 
 ---
 
@@ -371,4 +372,97 @@ R — Responsible · A — Accountable · C — Consulted · I — Informed
 5. **Черги:** горизонтальне масштабування Worker-ів, DLQ, idempotency key, Transactional Outbox (MassTransit EF Outbox), конфігурація брокера через `appsettings` / змінні оточення.
 
 ---
+
+## 7. Лабораторна робота 6 — Реплікація PostgreSQL
+
+### Запуск
+
+З кореня репозиторію виконайте команди в PowerShell 7 з Docker Desktop у режимі Linux containers.
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.lab6.yml --profile replica build companies-service-1
+docker compose -f docker-compose.yml -f docker-compose.lab6.yml --profile replica up -d --no-build --wait nginx postgres-replica
+pwsh -File script/lab6-demo.ps1
+```
+
+Якщо Windows не знаходить `pwsh`, встановіть PowerShell 7 командою `winget install --id Microsoft.PowerShell --exact --source winget` і відкрийте новий термінал. [Інструкція Microsoft](https://learn.microsoft.com/en-us/powershell/scripting/install/installing-powershell-on-windows)
+
+Якщо Docker повідомляє `network ... not found` під час запуску `postgres-replication-init`, видаліть цей одноразовий контейнер і повторіть команду запуску. Томи PostgreSQL зберігаються.
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.lab6.yml --profile replica rm -f postgres-replication-init
+docker compose -f docker-compose.yml -f docker-compose.lab6.yml --profile replica up -d --no-build --wait nginx postgres-replica
+```
+
+Якщо Primary створено заново, під час запуску Replica звіряє ідентифікатори кластерів. При розбіжності вона зберігає попередню копію в каталозі `standby.previous.*` у своєму томі та створює нову базову копію з поточного Primary.
+
+Команди використовують наявний том `pgdata` для Primary та окремий том `pgdata_replica` для Replica. Сервіс `postgres-replication-init` створює роль `lab6_replicator` зі спеціальним правом `REPLICATION`. Під час першого запуску `pg_basebackup` копіює кластер і створює конфігурацію standby. PostgreSQL 16 асинхронно передає WAL, а `hot_standby` дозволяє читати дані під час його відтворення. Окремий порт репліки на хості відсутній. Якщо потрібні сегменти WAL були очищені після тривалого простою, репліці потрібна нова базова копія. Для цієї конфігурації Primary утримує щонайменше 256 МБ WAL. [Документація PostgreSQL про потокову реплікацію](https://www.postgresql.org/docs/16/warm-standby.html)
+
+### Архітектура та маршрути
+
+```mermaid
+flowchart LR
+    Client([Клієнт]) --> Nginx[Nginx]
+    Nginx --> Companies[CompanyService × 3]
+    Companies --> DAL[EF Core / CompanyRepository]
+    DAL -->|Запис, міграції, читання за ID або email| P[(PostgreSQL Primary)]
+    DAL -->|Читання каталогу| R[(PostgreSQL Replica)]
+    DAL -.->|Каталог при недоступній репліці| P
+    P -->|Асинхронний WAL| R
+    Users[UserService / автентифікація] --> P
+    Worker[NotificationService / запис] --> P
+```
+
+| Операція | Джерело | Узгодженість |
+| --- | --- | --- |
+| `GET /api/Companies/GetAll` | Replica, з переходом на Primary при недоступності | Eventual consistency, каталог може відставати |
+| `GET /api/Companies/GetById/{id}`, `GET /api/Companies/GetByEmail/{email}` | Primary | Explicit Primary Routing забезпечує читання щойно зафіксованих змін |
+| `POST Create`, `PUT Update`, `DELETE Delete/{id}`, міграції EF Core | Primary | Єдиний вузол запису |
+| Автентифікація UserService | Primary | Читає актуальні облікові дані |
+
+Заголовок `X-DB-Source` показує джерело успішного читання CompanyService (`replica`, `primary` або `primary-fallback`). Конфігурація лабораторної пропускає Redis-кеш компаній, тож цей заголовок показує звернення до БД, а тести вимірюють саме маршрутизацію читань.
+
+### Відтворення затримки й відмов
+
+`lab6-demo.ps1` перевіряє read-only режим через `SHOW transaction_read_only`, призупиняє відтворення WAL і чекає стану `paused`. Після створення компанії каталог з Replica ще не містить нового ID, а `GetById` одразу повертає запис із Primary. Скрипт вимірює розрив WAL у байтах та час до появи запису в каталозі. Виміряний час включає штучну паузу й інтервал опитування. [Функції керування WAL у PostgreSQL](https://www.postgresql.org/docs/16/functions-admin.html)
+
+У локальній демонстрації розрив WAL становив 14 632 байти, а новий запис став видимим у каталозі через 1531 мс від відповіді на запис. Після відновлення replay Primary показав репліку в стані `streaming` з режимом `async`. Скрипт підтвердив HTTP 200 для каталогу в обох сценаріях відмови та HTTP 503 для запису й читання за ID під час зупинки Primary.
+
+| Збій | Каталог | Деталі компанії | Запис | `/health` |
+| --- | --- | --- | --- | --- |
+| Replica зупинена | `200 primary-fallback` | `200 primary` для наявної компанії | Доступний | `200 Degraded` |
+| Primary зупинений | `200 replica` | `503` | `503` | `200 Degraded` |
+| Обидва вузли недоступні | `503` | `503` | `503` | `503 Unhealthy` |
+
+Таблиця описує вже запущений CompanyService. Холодний старт застосовує міграції й потребує доступу до Primary. Після відновлення вузлів демонстраційний скрипт видаляє створений ним тестовий запис.
+
+### Порівняння під навантаженням
+
+```powershell
+pwsh -File script/lab6-benchmark.ps1
+```
+
+Скрипт використовує `k6-seed.js` і `k6-load.js` з лабораторної 5. Він наповнює каталог один раз, вимірює Single Primary, запускає й синхронізує Replica, а потім повторює ті самі рівні навантаження. На кожному рівні 90% операцій читають каталог, а 10% оновлюють згенеровані під час запуску компанії, тож кількість рядків однакова. Пропускну здатність обчислено як кількість успішних відповідей за секунду запланованого навантаження. Для читання успішною вважається відповідь від заданого вузла. k6 окремо виводить p95/p99 і кількість незапущених ітерацій. Перший рівень, де успішний RPS падає нижче 99% цільового, p95 перевищує 250 мс, k6 пропускає ітерації або читання переходить на інший вузол, вважаємо точкою насичення за критеріями лабораторної. JSON і `comparison.csv` зберігаються в `script/lab6-results`. Повторний запуск додає нові тестові компанії до локальної БД. [Режим constant arrival rate у k6](https://grafana.com/docs/k6/latest/using-k6/scenarios/executors/constant-arrival-rate/)
+
+### Результати вимірювання
+
+Замір від 25.11.2026 у Docker Desktop з 16 vCPU, доступними Docker, та лімітом 1 vCPU на вузол PostgreSQL. Каталог містив 1128 компаній. Для кожної топології використано три інстанси CompanyService, 200 віртуальних користувачів k6, 8 секунд прогріву і 10 секунд на рівень навантаження.
+
+| Цільовий RPS | Single Primary RPS | p95 / p99, мс | Пропущено | Primary + Replica RPS | p95 / p99, мс | Пропущено |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 100,1 | 31,74 / 97,19 | 0 | 100,1 | 29,66 / 46,42 | 0 |
+| 500 | 500,1 | 50,84 / 113,71 | 0 | 500,0 | 101,85 / 149,83 | 0 |
+| 900 | 265,1 | 1620,30 / 2643,06 | 5849 | 696,5 | 1387,02 / 1779,97 | 2012 |
+| 1500 | 181,7 | 1795,08 / 3050,10 | 12781 | 274,2 | 1917,48 / 2100,58 | 12157 |
+| 2200 | 179,8 | 1708,14 / 3169,95 | 19797 | 254,0 | 1995,65 / 2100,03 | 19390 |
+
+Обидві топології виконали критерії при 500 RPS і вперше порушили їх при 900 RPS. На рівні 900 RPS топологія з Replica обробила приблизно у 2,63 раза більше успішних запитів. При 500 RPS пропускна здатність була однаковою в межах заміру, а p95 з Replica був приблизно удвічі вищим. При 900, 1500 і 2200 RPS відповідь із Primary замість Replica отримали 24, 102 і 71 каталогових запитів відповідно. Ці відповіді не зараховано до успішного RPS для Replica.
+
+Це результат одного локального стенда з одним генератором k6. Він показує межу для повного HTTP-навантаження у цій конфігурації. Замір передував фінальній зміні обробки тайм-аутів PostgreSQL, яку перевірено окремим сценарієм зупинки вузлів.
+
+### Питання для захисту
+
+- При асинхронній реплікації Primary підтверджує commit без очікування Replica. При синхронній він чекає підтвердження від визначених вузлів. У напівсинхронній схемі підтвердження може вимагати отримання або збереження журналу на іншому вузлі, а його відтворення продовжується асинхронно. У PostgreSQL рівні `remote_write`, `on` і `remote_apply` розрізняють запис WAL в ОС репліки, збереження WAL на диск і його застосування. [Синхронна реплікація PostgreSQL](https://www.postgresql.org/docs/16/warm-standby.html#SYNCHRONOUS-REPLICATION)
+- При розриві зв’язку між вузлами CAP пояснює, чому доступний каталог може повертати старі дані, а операції з вимогою актуальності стають недоступними при втраті Primary. PACELC враховує ще й нормальний режим роботи, у якому синхронні підтвердження збільшують затримку запису заради сильнішої узгодженості. [Gilbert і Lynch про CAP](https://www.comp.nus.edu.sg/~gilbert/pubs/BrewersConjecture-SigAct.pdf) · [Abadi про PACELC](https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf)
+- Split-brain виникає, коли два вузли одночасно приймають записи як Primary. У лабораторній репліка залишається standby до повернення Primary. У кластері з автоматичним перемиканням кворум та алгоритм на кшталт Raft потрібні для узгодженого вибору лідера, а ізоляція колишнього Primary блокує його записи. [Ongaro й Ousterhout про Raft](https://raft.github.io/raft.pdf)
 

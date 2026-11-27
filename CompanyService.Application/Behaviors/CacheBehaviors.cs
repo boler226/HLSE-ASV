@@ -10,7 +10,10 @@ public interface ICachedQuery
 {
     string CacheKey { get; }
     TimeSpan Ttl { get; }
+    bool RequiresPrimary => false;
 }
+
+public sealed record CompanyCacheOptions(bool BypassAll, bool BypassPrimaryReads);
 
 /// <summary>Маркер для команд (запис), після успіху яких треба видалити ключі з Redis.</summary>
 public interface ICacheInvalidatingCommand
@@ -26,6 +29,7 @@ public interface ICacheInvalidatingCommand
 /// </summary>
 public class CachingBehavior<TRequest, TResponse>(
     IDistributedCache cache,
+    CompanyCacheOptions options,
     CacheCircuitBreaker breaker,
     ICacheTelemetry telemetry,
     ILogger<CachingBehavior<TRequest, TResponse>> logger
@@ -41,6 +45,12 @@ public class CachingBehavior<TRequest, TResponse>(
     {
 
         var key = request.CacheKey;
+
+        if (options.BypassAll || (options.BypassPrimaryReads && request.RequiresPrimary))
+        {
+            telemetry.Outcome = CacheOutcome.Bypass;
+            return await next();
+        }
 
         if (breaker.IsOpen)
         {
@@ -121,6 +131,7 @@ public class CachingBehavior<TRequest, TResponse>(
 /// </summary>
 public class CacheInvalidationBehavior<TRequest, TResponse>(
     IDistributedCache cache,
+    CompanyCacheOptions options,
     CacheCircuitBreaker breaker,
     ICacheTelemetry telemetry,
     ILogger<CacheInvalidationBehavior<TRequest, TResponse>> logger
@@ -134,6 +145,8 @@ public class CacheInvalidationBehavior<TRequest, TResponse>(
     {
 
         var response = await next();
+        if (options.BypassAll)
+            return response;
 
         var keys = request.CacheKeysToInvalidate;
         try

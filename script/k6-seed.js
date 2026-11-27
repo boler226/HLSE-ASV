@@ -5,9 +5,10 @@ import http from 'k6/http';
 import { check } from 'k6';
 
 const BASE = __ENV.BASE_URL || 'http://nginx';
-const RUN = Date.now().toString(36); // унікальні email при повторних запусках
+const RUN = __ENV.LAB6_SEED_RUN || Date.now().toString(36); // унікальні email при повторних запусках
 
 export const options = {
+  thresholds: { checks: ['rate==1'] },
   scenarios: {
     seed: {
       executor: 'shared-iterations',

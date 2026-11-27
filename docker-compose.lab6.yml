@@ -1,0 +1,80 @@
+x-lab6-db-env: &lab6-db-env
+  ConnectionStrings__PostgreSQLConnection: "Host=postgres;Port=5432;Database=UserService;Username=postgres;Password=boler2020;Timeout=2;Command Timeout=5"
+  ConnectionStrings__PostgreSQLReplica: "Host=postgres-replica;Port=5432;Database=UserService;Username=postgres;Password=boler2020;Timeout=2;Command Timeout=5"
+  Replication__UseReplica: "${LAB6_USE_REPLICA:-true}"
+  Replication__BypassCache: "true"
+  Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command: "Warning"
+
+services:
+  postgres:
+    cpus: ${LAB6_DB_CPUS:-1.0}
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=6
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - hba_file=/etc/postgresql/lab6-pg_hba.conf
+    volumes:
+      - ./postgres/lab6/pg_hba.conf:/etc/postgresql/lab6-pg_hba.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d UserService"]
+
+  postgres-replication-init:
+    image: postgres:16
+    profiles: [replica]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: boler2020
+      REPLICATION_PASSWORD: ${LAB6_REPLICATION_PASSWORD:-lab6-replication}
+    entrypoint: ["/bin/sh", "/opt/lab6/init-replication.sh"]
+    volumes:
+      - ./postgres/lab6:/opt/lab6:ro
+    networks:
+      - backend
+
+  postgres-replica:
+    image: postgres:16
+    profiles: [replica]
+    cpus: ${LAB6_DB_CPUS:-1.0}
+    depends_on:
+      postgres-replication-init:
+        condition: service_completed_successfully
+    environment:
+      PGDATA: /var/lib/postgresql/data/standby
+      REPLICATION_PASSWORD: ${LAB6_REPLICATION_PASSWORD:-lab6-replication}
+    entrypoint: ["/bin/sh", "/opt/lab6/start-replica.sh"]
+    volumes:
+      - pgdata_replica:/var/lib/postgresql/data
+      - ./postgres/lab6:/opt/lab6:ro
+    healthcheck:
+      test: ["CMD-SHELL", "psql -U postgres -d UserService -tAc 'SELECT pg_is_in_recovery()' | grep -qx t"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - backend
+
+  companies-service-1:
+    environment: *lab6-db-env
+  companies-service-2:
+    environment: *lab6-db-env
+  companies-service-3:
+    environment: *lab6-db-env
+
+  k6:
+    image: grafana/k6:0.54.0
+    profiles: [benchmark]
+    volumes:
+      - ./script:/scripts:ro
+    networks:
+      - backend
+
+volumes:
+  pgdata_replica:

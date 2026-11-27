@@ -16,9 +16,16 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 // PostgreSQL + Redis + RabbitMQ Ч весь стан живе назовн≥ процесу
+var replicaConnection = builder.Configuration.GetValue("Replication:UseReplica", true)
+    ? builder.Configuration.GetConnectionString("PostgreSQLReplica")
+    : null;
 builder.Services.AddInfrastructure(
     builder.Configuration.GetConnectionString("PostgreSQLConnection")!,
-    builder.Configuration.GetConnectionString("Redis")!);
+    builder.Configuration.GetConnectionString("Redis")!,
+    replicaConnection);
+builder.Services.AddSingleton(new CompanyCacheOptions(
+    BypassAll: builder.Configuration.GetValue<bool>("Replication:BypassCache"),
+    BypassPrimaryReads: !string.IsNullOrWhiteSpace(replicaConnection)));
 
 // Health checks (GET /health): PostgreSQL => Unhealthy(503), Redis => Degraded(200)
 builder.Services.AddHealthChecks()
@@ -38,7 +45,7 @@ builder.Services.AddCors(options => {
         policy.AllowAnyOrigin()
         .AllowAnyHeader()
         .AllowAnyMethod()
-        .WithExposedHeaders("X-Instance-ID", "X-Cache", "X-Cache-Invalidated");
+        .WithExposedHeaders("X-Instance-ID", "X-Cache", "X-Cache-Invalidated", "X-DB-Source");
     });
 });
 
@@ -57,6 +64,9 @@ var instanceId = Environment.MachineName;
 app.Use(async (ctx, next) => {
     ctx.Response.OnStarting(() => {
         ctx.Response.Headers["X-Instance-ID"] = instanceId;
+        if (ctx.RequestServices.GetRequiredService<CompanyDataRoute>().ReadSource is { } source
+            && ctx.Response.StatusCode < 400)
+            ctx.Response.Headers["X-DB-Source"] = source;
 
         // Ћаба 4: зв≥дки прийшли дан≥ (HIT / MISS / BYPASS) та €к≥ ключ≥ ≥нвал≥довано
         var cache = ctx.RequestServices.GetService<ICacheTelemetry>();
@@ -69,7 +79,24 @@ app.Use(async (ctx, next) => {
         }
         return Task.CompletedTask;
     });
-    await next();
+    try
+    {
+        await next();
+    }
+    catch (Exception ex) when (ctx.Request.Path.StartsWithSegments("/api/Companies")
+        && !ctx.Response.HasStarted && !ctx.RequestAborted.IsCancellationRequested
+        && PostgresAvailability.IsUnavailable(ex))
+    {
+        app.Logger.LogWarning(ex, "PostgreSQL unavailable for {Method} {Path}", ctx.Request.Method, ctx.Request.Path);
+        var write = HttpMethods.IsPost(ctx.Request.Method) || HttpMethods.IsPut(ctx.Request.Method)
+            || HttpMethods.IsPatch(ctx.Request.Method) || HttpMethods.IsDelete(ctx.Request.Method);
+        await Results.Problem(
+            statusCode: StatusCodes.Status503ServiceUnavailable,
+            title: write ? "Database writes unavailable" : "Database read unavailable",
+            detail: write ? "Primary PostgreSQL is unavailable. Only replica catalog reads can continue."
+                          : "The PostgreSQL node required for this read is unavailable.")
+            .ExecuteAsync(ctx);
+    }
 });
 
 // Ћаба 3: штучна затримка дл€ експерименту з асиметричним навантаженн€м.

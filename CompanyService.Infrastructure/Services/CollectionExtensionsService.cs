@@ -13,13 +13,20 @@ namespace CompanyService.Infrastructure.Services
         public static IServiceCollection AddInfrastructure(
             this IServiceCollection services,
             string connectionString,
-            string redisConnectionString)
+            string redisConnectionString,
+            string? replicaConnectionString = null)
         {
 
             // (прибрано Console.WriteLine з рядком підключення: у ньому пароль)
 
             services.AddDbContext<CompanyDbContext>(options =>
                 options.UseNpgsql(connectionString));
+            if (!string.IsNullOrWhiteSpace(replicaConnectionString))
+            {
+                services.AddDbContext<CompanyReplicaDbContext>(options =>
+                    options.UseNpgsql(replicaConnectionString));
+            }
+            services.AddScoped<CompanyDataRoute>();
 
             // Redis — спільний розподілений кеш. НЕ використовуємо IMemoryCache / AddDistributedMemoryCache,
             // бо це локальний стан конкретного процесу.
